@@ -119,3 +119,8 @@ Existing target repositories must use `main` as their default branch. The
 workflow imports existing repositories and configured files into temporary
 Terraform state before planning, so repeated runs can update them. State is
 not persisted between runs.
+
+For apply runs, the workflow temporarily removes branch protection, applies
+repository files and environments first, and recreates branch protection
+afterward. This bootstrap sequence is required because the required `CI`
+status check cannot exist until the CI workflow file has been committed.

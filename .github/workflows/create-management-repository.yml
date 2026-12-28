@@ -298,14 +298,58 @@ jobs:
         run: terraform validate
 
       - name: Create Terraform plan
-        run: terraform plan -input=false -var-file=repositories.tfvars.json -out=tfplan
+        run: |
+          terraform plan -input=false -var-file=repositories.tfvars.json \
+            -target=github_repository.target \
+            -target=github_repository_file.pipeline_files \
+            -target=github_repository_file.shared_workflows \
+            -target=github_repository_environment.target \
+            -target=github_actions_environment_variable.target \
+            -target=github_actions_environment_secret.target \
+            -out=bootstrap.tfplan
 
       - name: Show Terraform plan
-        run: terraform show -no-color tfplan
+        run: terraform show -no-color bootstrap.tfplan
+
+      - name: Remove branch protection before bootstrap apply
+        if: ${{ inputs.confirm_apply }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mapfile -t repositories < <(jq -r '.repositories | keys[]' repositories.tfvars.json)
+          for repository in "${repositories[@]}"; do
+            branch_pattern="$(jq -r --arg repository "$repository" \
+              '.repositories[$repository].branch_protection.pattern // "main"' repositories.tfvars.json)"
+            status="$(curl -sSL -o /dev/null -w '%{http_code}' \
+              -X DELETE \
+              -H "Authorization: Bearer $GITHUB_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              "$GITHUB_API_URL/repos/$GITHUB_OWNER/$repository/branches/$branch_pattern/protection")"
+            if [ "$status" != "204" ] && [ "$status" != "404" ]; then
+              echo "::error::Unable to remove branch protection for '$repository/$branch_pattern' (HTTP $status)."
+              exit 1
+            fi
+          done
 
       - name: Apply Terraform plan
         if: ${{ inputs.confirm_apply }}
-        run: terraform apply -input=false -auto-approve tfplan
+        run: terraform apply -input=false -auto-approve bootstrap.tfplan
+
+      - name: Create branch protection plan
+        if: ${{ inputs.confirm_apply }}
+        run: |
+          terraform plan -input=false -var-file=repositories.tfvars.json \
+            -target=github_branch_protection.target \
+            -out=branch-protection.tfplan
+
+      - name: Show branch protection plan
+        if: ${{ inputs.confirm_apply }}
+        run: terraform show -no-color branch-protection.tfplan
+
+      - name: Apply branch protection plan
+        if: ${{ inputs.confirm_apply }}
+        run: terraform apply -input=false -auto-approve branch-protection.tfplan
 
       - name: Explain plan-only run
         if: ${{ !inputs.confirm_apply }}
