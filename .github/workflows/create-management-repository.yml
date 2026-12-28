@@ -28,6 +28,8 @@ jobs:
       GITHUB_API_URL: ${{ github.api_url }}
       GITHUB_OWNER: ${{ github.repository_owner }}
       TF_VAR_github_owner: ${{ github.repository_owner }}
+      TF_VAR_environment_variable_values: ${{ vars.ENVIRONMENT_VARIABLE_VALUES_JSON || '{}' }}
+      TF_VAR_environment_secret_values: ${{ secrets.ENVIRONMENT_SECRET_VALUES_JSON || '{}' }}
       TF_IN_AUTOMATION: "true"
     steps:
       - name: Check out repository
@@ -126,6 +128,43 @@ jobs:
             fi
           done
 
+          if ! jq -e 'type == "object"' <<< "$TF_VAR_environment_variable_values" >/dev/null; then
+            echo "::error::ENVIRONMENT_VARIABLE_VALUES_JSON must be a JSON object."
+            exit 1
+          fi
+          if ! jq -e 'type == "object"' <<< "$TF_VAR_environment_secret_values" >/dev/null; then
+            echo "::error::ENVIRONMENT_SECRET_VALUES_JSON must be a JSON object."
+            exit 1
+          fi
+
+          for repository in "${repositories[@]}"; do
+            mapfile -t environments < <(jq -r --arg repository "$repository" \
+              '.repositories[$repository].environments | keys[]' "$config")
+            for environment in "${environments[@]}"; do
+              mapfile -t variable_names < <(jq -r --arg repository "$repository" --arg environment "$environment" \
+                '.repositories[$repository].environments[$environment].variables[]' "$config")
+              for variable_name in "${variable_names[@]}"; do
+                if ! jq -e --arg repository "$repository" --arg environment "$environment" --arg variable_name "$variable_name" \
+                  '.[$repository][$environment][$variable_name] | type == "string" and length > 0' \
+                  <<< "$TF_VAR_environment_variable_values" >/dev/null; then
+                  echo "::error::Missing environment variable value for $repository/$environment/$variable_name."
+                  exit 1
+                fi
+              done
+
+              mapfile -t secret_names < <(jq -r --arg repository "$repository" --arg environment "$environment" \
+                '.repositories[$repository].environments[$environment].secrets[]' "$config")
+              for secret_name in "${secret_names[@]}"; do
+                if ! jq -e --arg repository "$repository" --arg environment "$environment" --arg secret_name "$secret_name" \
+                  '.[$repository][$environment][$secret_name] | type == "string" and length > 0' \
+                  <<< "$TF_VAR_environment_secret_values" >/dev/null; then
+                  echo "::error::Missing environment secret value for $repository/$environment/$secret_name."
+                  exit 1
+                fi
+              done
+            done
+          done
+
       - name: Set up Terraform
         uses: hashicorp/setup-terraform@v3
 
@@ -146,10 +185,13 @@ jobs:
 
           template_repository="$(jq -r '.workflow_template_repository' repositories.tfvars.json)"
           mapfile -t template_paths < <(jq -r '.workflow_template_files | keys[]' repositories.tfvars.json)
+          # Import existing templates into this run's temporary Terraform state.
           for destination in "${template_paths[@]}"; do
+            # Encode special characters while preserving directory separators.
             encoded_path="$(python3 -c 'import sys,urllib.parse; print(urllib.parse.quote(sys.argv[1], safe="/"))' "$destination")"
             status="$(api_status "repos/$GITHUB_OWNER/$template_repository/contents/$encoded_path?ref=main")"
             if [ "$status" = "200" ]; then
+              # Terraform requires JSON-quoted keys in for_each resource addresses.
               file_key="$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$destination")"
               terraform import -input=false -var-file=repositories.tfvars.json \
                 "github_repository_file.shared_workflows[$file_key]" "$template_repository:$destination:main"
@@ -159,6 +201,7 @@ jobs:
             fi
           done
 
+          # Restore existing target resources because each run starts with empty state.
           mapfile -t repositories < <(jq -r '.repositories | keys[]' repositories.tfvars.json)
           for repository in "${repositories[@]}"; do
             status="$(api_status "repos/$GITHUB_OWNER/$repository")"
@@ -174,12 +217,67 @@ jobs:
             terraform import -input=false -var-file=repositories.tfvars.json \
               "github_repository.target[$repository_key]" "$repository"
 
+            branch_pattern="$(jq -r --arg repository "$repository" \
+              '.repositories[$repository].branch_protection.pattern // "main"' repositories.tfvars.json)"
+            status="$(api_status "repos/$GITHUB_OWNER/$repository/branches/$branch_pattern/protection")"
+            if [ "$status" = "200" ]; then
+              terraform import -input=false -var-file=repositories.tfvars.json \
+                "github_branch_protection.target[$repository_key]" "$repository:$branch_pattern"
+            elif [ "$status" != "404" ]; then
+              echo "::error::Branch protection lookup for '$repository/$branch_pattern' failed with HTTP status $status."
+              exit 1
+            fi
+
+            mapfile -t environments < <(jq -r --arg repository "$repository" \
+              '.repositories[$repository].environments | keys[]' repositories.tfvars.json)
+            for environment in "${environments[@]}"; do
+              environment_key="$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1] + "::" + sys.argv[2]))' "$repository" "$environment")"
+              status="$(api_status "repos/$GITHUB_OWNER/$repository/environments/$environment")"
+              if [ "$status" = "200" ]; then
+                terraform import -input=false -var-file=repositories.tfvars.json \
+                  "github_repository_environment.target[$environment_key]" "$repository:$environment"
+              elif [ "$status" != "404" ]; then
+                echo "::error::Environment lookup for '$repository/$environment' failed with HTTP status $status."
+                exit 1
+              fi
+
+              mapfile -t variable_names < <(jq -r --arg repository "$repository" --arg environment "$environment" \
+                '.repositories[$repository].environments[$environment].variables[]' repositories.tfvars.json)
+              for variable_name in "${variable_names[@]}"; do
+                status="$(api_status "repos/$GITHUB_OWNER/$repository/environments/$environment/variables/$variable_name")"
+                if [ "$status" = "200" ]; then
+                  variable_key="$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1] + "::" + sys.argv[2] + "::" + sys.argv[3]))' "$repository" "$environment" "$variable_name")"
+                  terraform import -input=false -var-file=repositories.tfvars.json \
+                    "github_actions_environment_variable.target[$variable_key]" "$repository:$environment:$variable_name"
+                elif [ "$status" != "404" ]; then
+                  echo "::error::Environment variable lookup for '$repository/$environment/$variable_name' failed with HTTP status $status."
+                  exit 1
+                fi
+              done
+
+              mapfile -t secret_names < <(jq -r --arg repository "$repository" --arg environment "$environment" \
+                '.repositories[$repository].environments[$environment].secrets[]' repositories.tfvars.json)
+              for secret_name in "${secret_names[@]}"; do
+                status="$(api_status "repos/$GITHUB_OWNER/$repository/environments/$environment/secrets/$secret_name")"
+                if [ "$status" = "200" ]; then
+                  secret_key="$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1] + "::" + sys.argv[2] + "::" + sys.argv[3]))' "$repository" "$environment" "$secret_name")"
+                  terraform import -input=false -var-file=repositories.tfvars.json \
+                    "github_actions_environment_secret.target[$secret_key]" "$repository:$environment:$secret_name"
+                elif [ "$status" != "404" ]; then
+                  echo "::error::Environment secret lookup for '$repository/$environment/$secret_name' failed with HTTP status $status."
+                  exit 1
+                fi
+              done
+            done
+
             mapfile -t destinations < <(jq -r --arg repository "$repository" \
               '.repositories[$repository].files | keys[]' repositories.tfvars.json)
             for destination in "${destinations[@]}"; do
+              # Encode destination paths before querying GitHub's Contents API.
               encoded_path="$(python3 -c 'import sys,urllib.parse; print(urllib.parse.quote(sys.argv[1], safe="/"))' "$destination")"
               status="$(api_status "repos/$GITHUB_OWNER/$repository/contents/$encoded_path?ref=main")"
               if [ "$status" = "200" ]; then
+                # Quote the repository/path composite key for Terraform.
                 file_key="$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1] + "::" + sys.argv[2]))' "$repository" "$destination")"
                 terraform import -input=false -var-file=repositories.tfvars.json \
                   "github_repository_file.pipeline_files[$file_key]" "$repository:$destination:main"
