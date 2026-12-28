@@ -105,7 +105,10 @@ target repository at the configured root module path.
 2. Add the PAT value as the `ORG_BOOTSTRAP_PAT` Actions secret. Its displayed
    name is only a label. The token must be organization-approved and able to
    create repositories and write contents to both the shared workflow repo
-   and target repos.
+   and target repos. For branch protection, the fine-grained PAT needs
+   **Administration: Read and write** for each target repository. A classic
+   PAT needs the `repo` scope. If the organization uses SSO, authorize the PAT
+   for the organization.
 3. Commit and push the config, Terraform root, workflow source files, and
    reusable workflow source files to `main`.
 4. Open **Actions → Create repositories and copy GitHub Actions workflows → Run
