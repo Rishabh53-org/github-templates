@@ -75,13 +75,13 @@ variable "repositories" {
 }
 
 variable "environment_variable_values" {
-  description = "Per-repository environment variable values supplied by the current repository's ENVIRONMENT_VARIABLE_VALUES_JSON Actions variable."
+  description = "Per-repository environment variable values supplied by repositories.tfvars.json."
   type        = map(map(map(string)))
   default     = {}
 }
 
 variable "environment_secret_values" {
-  description = "Per-repository environment secret values supplied by the current repository's ENVIRONMENT_SECRET_VALUES_JSON Actions secret."
+  description = "Per-repository environment secret values supplied by repositories.tfvars.json."
   type        = map(map(map(string)))
   default     = {}
   sensitive   = true

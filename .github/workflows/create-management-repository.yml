@@ -28,8 +28,6 @@ jobs:
       GITHUB_API_URL: ${{ github.api_url }}
       GITHUB_OWNER: ${{ github.repository_owner }}
       TF_VAR_github_owner: ${{ github.repository_owner }}
-      TF_VAR_environment_variable_values: ${{ vars.ENVIRONMENT_VARIABLE_VALUES_JSON || '{}' }}
-      TF_VAR_environment_secret_values: ${{ secrets.ENVIRONMENT_SECRET_VALUES_JSON || '{}' }}
       TF_IN_AUTOMATION: "true"
     steps:
       - name: Check out repository
@@ -47,6 +45,11 @@ jobs:
 
           config="repositories.tfvars.json"
           jq -e '.repositories | type == "object" and length > 0' "$config" >/dev/null
+
+          environment_variable_values="$(jq -c '.environment_variable_values // {}' "$config")"
+          environment_secret_values="$(jq -c '.environment_secret_values // {}' "$config")"
+          echo "TF_VAR_environment_variable_values=$environment_variable_values" >> "$GITHUB_ENV"
+          echo "TF_VAR_environment_secret_values=$environment_secret_values" >> "$GITHUB_ENV"
 
           template_repository="$(jq -r '.workflow_template_repository' "$config")"
           if [ -z "$template_repository" ] || [ "$template_repository" = "null" ]; then
@@ -128,12 +131,12 @@ jobs:
             fi
           done
 
-          if ! jq -e 'type == "object"' <<< "$TF_VAR_environment_variable_values" >/dev/null; then
-            echo "::error::ENVIRONMENT_VARIABLE_VALUES_JSON must be a JSON object."
+          if ! jq -e 'type == "object"' <<< "$environment_variable_values" >/dev/null; then
+            echo "::error::environment_variable_values in repositories.tfvars.json must be a JSON object."
             exit 1
           fi
-          if ! jq -e 'type == "object"' <<< "$TF_VAR_environment_secret_values" >/dev/null; then
-            echo "::error::ENVIRONMENT_SECRET_VALUES_JSON must be a JSON object."
+          if ! jq -e 'type == "object"' <<< "$environment_secret_values" >/dev/null; then
+            echo "::error::environment_secret_values in repositories.tfvars.json must be a JSON object."
             exit 1
           fi
 
@@ -146,7 +149,7 @@ jobs:
               for variable_name in "${variable_names[@]}"; do
                 if ! jq -e --arg repository "$repository" --arg environment "$environment" --arg variable_name "$variable_name" \
                   '.[$repository][$environment][$variable_name] | type == "string" and length > 0' \
-                  <<< "$TF_VAR_environment_variable_values" >/dev/null; then
+                  <<< "$environment_variable_values" >/dev/null; then
                   echo "::error::Missing environment variable value for $repository/$environment/$variable_name."
                   exit 1
                 fi
@@ -157,7 +160,7 @@ jobs:
               for secret_name in "${secret_names[@]}"; do
                 if ! jq -e --arg repository "$repository" --arg environment "$environment" --arg secret_name "$secret_name" \
                   '.[$repository][$environment][$secret_name] | type == "string" and length > 0' \
-                  <<< "$TF_VAR_environment_secret_values" >/dev/null; then
+                  <<< "$environment_secret_values" >/dev/null; then
                   echo "::error::Missing environment secret value for $repository/$environment/$secret_name."
                   exit 1
                 fi

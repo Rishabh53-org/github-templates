@@ -33,8 +33,9 @@ Each repository entry in `repositories.tfvars.json` can define:
 - `environments`: a map of environment names to `variables` and `secrets`
   lists. The example configures `plan` and `apply` environments.
 
-The workflow creates environment variables from the current repository's
-`ENVIRONMENT_VARIABLE_VALUES_JSON` Actions variable. Its JSON shape is:
+The workflow creates environment variables from
+`environment_variable_values` in `repositories.tfvars.json`. The test
+configuration already contains test values. Its JSON shape is:
 
 ```json
 {
@@ -62,9 +63,9 @@ The workflow creates environment variables from the current repository's
 Add a matching entry for each configured repository. The `apply` environment
 uses the same variable names but can have different values.
 
-Environment secret values come from the current repository's
-`ENVIRONMENT_SECRET_VALUES_JSON` Actions secret. Use the same nested shape,
-but place secret values under the configured secret names:
+Environment secret values come from `environment_secret_values` in
+`repositories.tfvars.json`. Use the same nested shape, but place test secret
+values under the configured secret names:
 
 ```json
 {
@@ -79,10 +80,11 @@ but place secret values under the configured secret names:
 }
 ```
 
-Never commit secret values or put them in `repositories.tfvars.json`.
-The workflow validates that every configured variable/secret name has a
-non-empty value before Terraform runs. The secret JSON is passed as a
-sensitive Terraform variable and is not printed.
+The example contains fake test secret values only. Never put real credentials
+in `repositories.tfvars.json`; use a separate secret-management flow for real
+deployments. The workflow validates that every configured variable/secret
+name has a non-empty value before Terraform runs. Terraform creates the
+environment variables and secrets.
 
 Add a key under `repositories` in the tfvars JSON to create another repo.
 Within each repo, `files` maps the destination path to a source file path and,
@@ -104,12 +106,9 @@ target repository at the configured root module path.
    name is only a label. The token must be organization-approved and able to
    create repositories and write contents to both the shared workflow repo
    and target repos.
-3. Add `ENVIRONMENT_VARIABLE_VALUES_JSON` as a repository Actions variable
-   and `ENVIRONMENT_SECRET_VALUES_JSON` as a repository Actions secret using
-   the JSON shapes above.
-4. Commit and push the config, Terraform root, workflow source files, and
+3. Commit and push the config, Terraform root, workflow source files, and
    reusable workflow source files to `main`.
-5. Open **Actions → Create repositories and copy GitHub Actions workflows → Run
+4. Open **Actions → Create repositories and copy GitHub Actions workflows → Run
    workflow**. Leave `confirm_apply` off to review the plan, then rerun with
    `confirm_apply` enabled to create/update the repos and files.
 
