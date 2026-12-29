@@ -26,6 +26,10 @@ repository.
 
 ## Branch protection and environments
 
+The repository/file workflow manages branch protection. A separate workflow,
+**Create repository environments and values**, manages environments,
+variables, and secrets.
+
 Each repository entry in `repositories.tfvars.json` can define:
 
 - `branch_protection`: the `main` branch policy, required PR approval count,
@@ -33,7 +37,7 @@ Each repository entry in `repositories.tfvars.json` can define:
 - `environments`: a map of environment names to `variables` and `secrets`
   lists. The example configures `plan` and `apply` environments.
 
-The workflow creates environment variables from
+The environment workflow creates environment variables from
 `environment_variable_values` in `repositories.tfvars.json`. The test
 configuration already contains test values. Its JSON shape is:
 
@@ -111,16 +115,22 @@ target repository at the configured root module path.
    for the organization.
 3. Commit and push the config, Terraform root, workflow source files, and
    reusable workflow source files to `main`.
-4. Open **Actions → Create repositories and copy GitHub Actions workflows → Run
+4. Open **Actions → Create repositories and copy GitHub Actions workflow files → Run
    workflow**. Leave `confirm_apply` off to review the plan, then rerun with
    `confirm_apply` enabled to create/update the repos and files.
+5. Open **Actions → Create repository environments and values → Run
+   workflow**. Leave `confirm_apply` off to review the environment plan, then
+   rerun with `confirm_apply` enabled to create/update environments,
+   variables, and secrets.
 
 Existing target repositories must use `main` as their default branch. The
 workflow imports existing repositories and configured files into temporary
 Terraform state before planning, so repeated runs can update them. State is
 not persisted between runs.
 
-For apply runs, the workflow temporarily removes branch protection, applies
-repository files and environments first, and recreates branch protection
+For apply runs, the repository/file workflow temporarily removes branch
+protection, applies repository files, and recreates branch protection
 afterward. This bootstrap sequence is required because the required `CI`
 status check cannot exist until the CI workflow file has been committed.
+Environments, variables, and secrets are managed separately by the
+environment workflow.
