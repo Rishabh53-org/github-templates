@@ -1,0 +1,269 @@
+name: Create repositories and copy GitHub Actions workflow files
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm_apply:
+        description: Apply the reviewed Terraform plan
+        required: true
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: create-repositories-from-tfvars
+  cancel-in-progress: false
+
+jobs:
+  create:
+    name: Create repositories and copy configured workflows
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: bootstrap/github
+    env:
+      GITHUB_TOKEN: ${{ secrets.ORG_BOOTSTRAP_PAT }}
+      GITHUB_API_URL: ${{ github.api_url }}
+      GITHUB_OWNER: ${{ github.repository_owner }}
+      TF_VAR_github_owner: ${{ github.repository_owner }}
+      TF_IN_AUTOMATION: "true"
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Validate repository and file configuration
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [ -z "$GITHUB_TOKEN" ]; then
+            echo "::error::Add the PAT value as the ORG_BOOTSTRAP_PAT Actions secret."
+            exit 1
+          fi
+
+          config="repositories.tfvars.json"
+          jq -e '.repositories | type == "object" and length > 0' "$config" >/dev/null
+
+          template_repository="$(jq -r '.workflow_template_repository' "$config")"
+          if [ -z "$template_repository" ] || [ "$template_repository" = "null" ]; then
+            echo "::error::Set workflow_template_repository in $config."
+            exit 1
+          fi
+          status="$(curl -sSL -o /dev/null -w '%{http_code}' \
+            -H "Authorization: Bearer $GITHUB_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "$GITHUB_API_URL/repos/$GITHUB_OWNER/$template_repository")"
+          if [ "$status" != "200" ]; then
+            echo "::error::Shared workflow repository '$template_repository' must already exist and be accessible (HTTP $status)."
+            exit 1
+          fi
+
+          mapfile -t template_paths < <(jq -r '.workflow_template_files | keys[]' "$config")
+          if [ "${#template_paths[@]}" -eq 0 ]; then
+            echo "::error::Configure reusable workflows in $config."
+            exit 1
+          fi
+          for destination in "${template_paths[@]}"; do
+            if [[ "$destination" = /* || "$destination" = ".." || "$destination" = ../* || "$destination" = */../* || "$destination" = */.. ]]; then
+              echo "::error::Template destination paths must be relative and cannot contain '..': $destination"
+              exit 1
+            fi
+            source="$(jq -r --arg destination "$destination" \
+              '.workflow_template_files[$destination].source' "$config")"
+            if [[ "$source" = /* || "$source" = ".." || "$source" = ../* || "$source" = */../* || "$source" = */.. || ! -f "$GITHUB_WORKSPACE/$source" ]]; then
+              echo "::error::Configured reusable workflow source must be a repository-relative file path that exists: $source"
+              exit 1
+            fi
+          done
+
+          mapfile -t repositories < <(jq -r '.repositories | keys[]' "$config")
+          for repository in "${repositories[@]}"; do
+            if [[ ! "$repository" =~ ^[A-Za-z0-9._-]{1,100}$ ]]; then
+              echo "::error::Invalid GitHub repository name in $config: $repository"
+              exit 1
+            fi
+            current_repository="${GITHUB_REPOSITORY#*/}"
+            if [ "${repository,,}" = "${current_repository,,}" ]; then
+              echo "::error::A target repository cannot be the repository running this workflow: $repository"
+              exit 1
+            fi
+
+            mapfile -t destinations < <(jq -r --arg repository "$repository" \
+              '.repositories[$repository].files | keys[]' "$config")
+            if [ "${#destinations[@]}" -eq 0 ]; then
+              echo "::error::No files configured for repository $repository."
+              exit 1
+            fi
+
+            for destination in "${destinations[@]}"; do
+              if [[ "$destination" = /* || "$destination" = ".." || "$destination" = ../* || "$destination" = */../* || "$destination" = */.. ]]; then
+                echo "::error::Destination paths must be relative and cannot contain '..': $destination"
+                exit 1
+              fi
+              source="$(jq -r --arg repository "$repository" --arg destination "$destination" \
+                '.repositories[$repository].files[$destination].source' "$config")"
+              if [[ "$source" = /* || "$source" = ".." || "$source" = ../* || "$source" = */../* || "$source" = */.. || ! -f "$GITHUB_WORKSPACE/$source" ]]; then
+                echo "::error::Configured source must be a repository-relative file path that exists: $source"
+                exit 1
+              fi
+            done
+
+            status="$(curl -sSL -o "$RUNNER_TEMP/repository.json" -w '%{http_code}' \
+              -H "Authorization: Bearer $GITHUB_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              "$GITHUB_API_URL/repos/$GITHUB_OWNER/$repository")"
+            if [ "$status" = "200" ]; then
+              default_branch="$(jq -r .default_branch "$RUNNER_TEMP/repository.json")"
+              if [ "$default_branch" != "main" ]; then
+                echo "::error::Existing repository '$repository' must use the main default branch; found '$default_branch'."
+                exit 1
+              fi
+            elif [ "$status" != "404" ]; then
+              echo "::error::Repository lookup for '$repository' failed with HTTP status $status."
+              exit 1
+            fi
+          done
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@v3
+
+      - name: Initialize Terraform without a backend
+        run: terraform init -backend=false -input=false
+
+      - name: Adopt existing repositories and files
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          api_status() {
+            curl -sSL -o /dev/null -w '%{http_code}' \
+              -H "Authorization: Bearer $GITHUB_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              "$GITHUB_API_URL/$1"
+          }
+
+          template_repository="$(jq -r '.workflow_template_repository' repositories.tfvars.json)"
+          mapfile -t template_paths < <(jq -r '.workflow_template_files | keys[]' repositories.tfvars.json)
+          # Import existing templates into this run's temporary Terraform state.
+          for destination in "${template_paths[@]}"; do
+            # Encode special characters while preserving directory separators.
+            encoded_path="$(python3 -c 'import sys,urllib.parse; print(urllib.parse.quote(sys.argv[1], safe="/"))' "$destination")"
+            status="$(api_status "repos/$GITHUB_OWNER/$template_repository/contents/$encoded_path?ref=main")"
+            if [ "$status" = "200" ]; then
+              # Terraform requires JSON-quoted keys in for_each resource addresses.
+              file_key="$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$destination")"
+              terraform import -input=false -var-file=repositories.tfvars.json \
+                "github_repository_file.shared_workflows[$file_key]" "$template_repository:$destination:main"
+            elif [ "$status" != "404" ]; then
+              echo "::error::Reusable workflow lookup for '$template_repository/$destination' failed with HTTP status $status."
+              exit 1
+            fi
+          done
+
+          # Restore existing target resources because each run starts with empty state.
+          mapfile -t repositories < <(jq -r '.repositories | keys[]' repositories.tfvars.json)
+          for repository in "${repositories[@]}"; do
+            status="$(api_status "repos/$GITHUB_OWNER/$repository")"
+            if [ "$status" = "404" ]; then
+              echo "Repository '$repository' does not exist yet; Terraform will create it."
+              continue
+            elif [ "$status" != "200" ]; then
+              echo "::error::Repository lookup for '$repository' failed with HTTP status $status."
+              exit 1
+            fi
+
+            repository_key="$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$repository")"
+            terraform import -input=false -var-file=repositories.tfvars.json \
+              "github_repository.target[$repository_key]" "$repository"
+
+            branch_pattern="$(jq -r --arg repository "$repository" \
+              '.repositories[$repository].branch_protection.pattern // "main"' repositories.tfvars.json)"
+            status="$(api_status "repos/$GITHUB_OWNER/$repository/branches/$branch_pattern/protection")"
+            if [ "$status" = "200" ]; then
+              terraform import -input=false -var-file=repositories.tfvars.json \
+                "github_branch_protection.target[$repository_key]" "$repository:$branch_pattern"
+            elif [ "$status" = "403" ]; then
+              echo "::error::The PAT cannot read branch protection for '$repository'. Grant repository Administration read/write permission and authorize the PAT for the organization."
+              exit 1
+            elif [ "$status" != "404" ]; then
+              echo "::error::Branch protection lookup for '$repository/$branch_pattern' failed with HTTP status $status."
+              exit 1
+            fi
+
+            mapfile -t destinations < <(jq -r --arg repository "$repository" \
+              '.repositories[$repository].files | keys[]' repositories.tfvars.json)
+            for destination in "${destinations[@]}"; do
+              # Encode destination paths before querying GitHub's Contents API.
+              encoded_path="$(python3 -c 'import sys,urllib.parse; print(urllib.parse.quote(sys.argv[1], safe="/"))' "$destination")"
+              status="$(api_status "repos/$GITHUB_OWNER/$repository/contents/$encoded_path?ref=main")"
+              if [ "$status" = "200" ]; then
+                # Quote the repository/path composite key for Terraform.
+                file_key="$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1] + "::" + sys.argv[2]))' "$repository" "$destination")"
+                terraform import -input=false -var-file=repositories.tfvars.json \
+                  "github_repository_file.pipeline_files[$file_key]" "$repository:$destination:main"
+              elif [ "$status" != "404" ]; then
+                echo "::error::File lookup for '$repository/$destination' failed with HTTP status $status."
+                exit 1
+              fi
+            done
+          done
+
+      - name: Validate Terraform
+        run: terraform validate
+
+      - name: Create Terraform plan
+        run: |
+          terraform plan -input=false -var-file=repositories.tfvars.json \
+            -target=github_repository.target \
+            -target=github_repository_file.pipeline_files \
+            -target=github_repository_file.shared_workflows \
+            -out=bootstrap.tfplan
+
+      - name: Show Terraform plan
+        run: terraform show -no-color bootstrap.tfplan
+
+      - name: Remove branch protection before bootstrap apply
+        if: ${{ inputs.confirm_apply }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mapfile -t repositories < <(jq -r '.repositories | keys[]' repositories.tfvars.json)
+          for repository in "${repositories[@]}"; do
+            branch_pattern="$(jq -r --arg repository "$repository" \
+              '.repositories[$repository].branch_protection.pattern // "main"' repositories.tfvars.json)"
+            status="$(curl -sSL -o /dev/null -w '%{http_code}' \
+              -X DELETE \
+              -H "Authorization: Bearer $GITHUB_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              "$GITHUB_API_URL/repos/$GITHUB_OWNER/$repository/branches/$branch_pattern/protection")"
+            if [ "$status" != "204" ] && [ "$status" != "404" ]; then
+              echo "::error::Unable to remove branch protection for '$repository/$branch_pattern' (HTTP $status)."
+              exit 1
+            fi
+          done
+
+      - name: Apply Terraform plan
+        if: ${{ inputs.confirm_apply }}
+        run: terraform apply -input=false -auto-approve bootstrap.tfplan
+
+      - name: Create branch protection plan
+        if: ${{ inputs.confirm_apply }}
+        run: |
+          terraform plan -input=false -var-file=repositories.tfvars.json \
+            -target=github_branch_protection.target \
+            -out=branch-protection.tfplan
+
+      - name: Show branch protection plan
+        if: ${{ inputs.confirm_apply }}
+        run: terraform show -no-color branch-protection.tfplan
+
+      - name: Apply branch protection plan
+        if: ${{ inputs.confirm_apply }}
+        run: terraform apply -input=false -auto-approve branch-protection.tfplan
+
+      - name: Explain plan-only run
+        if: ${{ !inputs.confirm_apply }}
+        run: echo "Plan only. Review it, then run this workflow again with confirm_apply enabled."

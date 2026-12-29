@@ -1,0 +1,174 @@
+name: Create repository environments and values
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm_apply:
+        description: Apply the reviewed environment Terraform plan
+        required: true
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: create-repository-environments
+  cancel-in-progress: false
+
+jobs:
+  environments:
+    name: Create repository environments, variables, and secrets
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: bootstrap/github
+    env:
+      GITHUB_TOKEN: ${{ secrets.ORG_BOOTSTRAP_PAT }}
+      GITHUB_API_URL: ${{ github.api_url }}
+      GITHUB_OWNER: ${{ github.repository_owner }}
+      TF_VAR_github_owner: ${{ github.repository_owner }}
+      TF_IN_AUTOMATION: "true"
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Validate environment configuration
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          config="repositories.tfvars.json"
+          jq -e '.repositories | type == "object" and length > 0' "$config" >/dev/null
+
+          environment_variable_values="$(jq -c '.environment_variable_values // {}' "$config")"
+          environment_secret_values="$(jq -c '.environment_secret_values // {}' "$config")"
+          echo "TF_VAR_environment_variable_values=$environment_variable_values" >> "$GITHUB_ENV"
+          echo "TF_VAR_environment_secret_values=$environment_secret_values" >> "$GITHUB_ENV"
+
+          mapfile -t repositories < <(jq -r '.repositories | keys[]' "$config")
+          for repository in "${repositories[@]}"; do
+            status="$(curl -sSL -o /dev/null -w '%{http_code}' \
+              -H "Authorization: Bearer $GITHUB_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              "$GITHUB_API_URL/repos/$GITHUB_OWNER/$repository")"
+            if [ "$status" != "200" ]; then
+              echo "::error::Target repository '$repository' must exist before environments can be created (HTTP $status)."
+              exit 1
+            fi
+
+            mapfile -t environments < <(jq -r --arg repository "$repository" \
+              '.repositories[$repository].environments | keys[]' "$config")
+            for environment in "${environments[@]}"; do
+              mapfile -t variable_names < <(jq -r --arg repository "$repository" --arg environment "$environment" \
+                '.repositories[$repository].environments[$environment].variables[]' "$config")
+              for variable_name in "${variable_names[@]}"; do
+                if ! jq -e --arg repository "$repository" --arg environment "$environment" --arg variable_name "$variable_name" \
+                  '.[$repository][$environment][$variable_name] | type == "string" and length > 0' \
+                  <<< "$environment_variable_values" >/dev/null; then
+                  echo "::error::Missing environment variable value for $repository/$environment/$variable_name."
+                  exit 1
+                fi
+              done
+
+              mapfile -t secret_names < <(jq -r --arg repository "$repository" --arg environment "$environment" \
+                '.repositories[$repository].environments[$environment].secrets[]' "$config")
+              for secret_name in "${secret_names[@]}"; do
+                if ! jq -e --arg repository "$repository" --arg environment "$environment" --arg secret_name "$secret_name" \
+                  '.[$repository][$environment][$secret_name] | type == "string" and length > 0' \
+                  <<< "$environment_secret_values" >/dev/null; then
+                  echo "::error::Missing environment secret value for $repository/$environment/$secret_name."
+                  exit 1
+                fi
+              done
+            done
+          done
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@v3
+
+      - name: Initialize Terraform without a backend
+        run: terraform init -backend=false -input=false
+
+      - name: Adopt existing environments and values
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          api_status() {
+            curl -sSL -o /dev/null -w '%{http_code}' \
+              -H "Authorization: Bearer $GITHUB_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              "$GITHUB_API_URL/$1"
+          }
+
+          mapfile -t repositories < <(jq -r '.repositories | keys[]' repositories.tfvars.json)
+          for repository in "${repositories[@]}"; do
+            repository_key="$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$repository")"
+            terraform import -input=false -var-file=repositories.tfvars.json \
+              "github_repository.target[$repository_key]" "$repository"
+
+            mapfile -t environments < <(jq -r --arg repository "$repository" \
+              '.repositories[$repository].environments | keys[]' repositories.tfvars.json)
+            for environment in "${environments[@]}"; do
+              environment_key="$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1] + "::" + sys.argv[2]))' "$repository" "$environment")"
+              status="$(api_status "repos/$GITHUB_OWNER/$repository/environments/$environment")"
+              if [ "$status" = "200" ]; then
+                terraform import -input=false -var-file=repositories.tfvars.json \
+                  "github_repository_environment.target[$environment_key]" "$repository:$environment"
+              elif [ "$status" != "404" ]; then
+                echo "::error::Environment lookup for '$repository/$environment' failed with HTTP status $status."
+                exit 1
+              fi
+
+              mapfile -t variable_names < <(jq -r --arg repository "$repository" --arg environment "$environment" \
+                '.repositories[$repository].environments[$environment].variables[]' repositories.tfvars.json)
+              for variable_name in "${variable_names[@]}"; do
+                status="$(api_status "repos/$GITHUB_OWNER/$repository/environments/$environment/variables/$variable_name")"
+                if [ "$status" = "200" ]; then
+                  variable_key="$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1] + "::" + sys.argv[2] + "::" + sys.argv[3]))' "$repository" "$environment" "$variable_name")"
+                  terraform import -input=false -var-file=repositories.tfvars.json \
+                    "github_actions_environment_variable.target[$variable_key]" "$repository:$environment:$variable_name"
+                elif [ "$status" != "404" ]; then
+                  echo "::error::Environment variable lookup for '$repository/$environment/$variable_name' failed with HTTP status $status."
+                  exit 1
+                fi
+              done
+
+              mapfile -t secret_names < <(jq -r --arg repository "$repository" --arg environment "$environment" \
+                '.repositories[$repository].environments[$environment].secrets[]' repositories.tfvars.json)
+              for secret_name in "${secret_names[@]}"; do
+                status="$(api_status "repos/$GITHUB_OWNER/$repository/environments/$environment/secrets/$secret_name")"
+                if [ "$status" = "200" ]; then
+                  secret_key="$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1] + "::" + sys.argv[2] + "::" + sys.argv[3]))' "$repository" "$environment" "$secret_name")"
+                  terraform import -input=false -var-file=repositories.tfvars.json \
+                    "github_actions_environment_secret.target[$secret_key]" "$repository:$environment:$secret_name"
+                elif [ "$status" != "404" ]; then
+                  echo "::error::Environment secret lookup for '$repository/$environment/$secret_name' failed with HTTP status $status."
+                  exit 1
+                fi
+              done
+            done
+          done
+
+      - name: Validate Terraform
+        run: terraform validate
+
+      - name: Create environment Terraform plan
+        run: |
+          terraform plan -input=false -var-file=repositories.tfvars.json \
+            -target=github_repository_environment.target \
+            -target=github_actions_environment_variable.target \
+            -target=github_actions_environment_secret.target \
+            -out=environment.tfplan
+
+      - name: Show environment Terraform plan
+        run: terraform show -no-color environment.tfplan
+
+      - name: Apply environment Terraform plan
+        if: ${{ inputs.confirm_apply }}
+        run: terraform apply -input=false -auto-approve environment.tfplan
+
+      - name: Explain plan-only run
+        if: ${{ !inputs.confirm_apply }}
+        run: echo "Plan only. Review it, then run this workflow again with confirm_apply enabled."

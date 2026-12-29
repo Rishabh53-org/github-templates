@@ -1,93 +1,136 @@
-# GitHub repository and Entra identity bootstrap
+# GitHub Actions workflow bootstrap
 
-This repository contains two separate Terraform stages. The first uses the
-GitHub provider only; it does not connect to Azure or need an Azure
-subscription.
+The manually dispatched workflow creates or updates one or more GitHub
+repositories and copies the files configured in
+[`bootstrap/github/repositories.tfvars.json`](./bootstrap/github/repositories.tfvars.json).
+Repository names, copied file names and source paths, and reusable workflow
+settings are all configured there. The workflow does not copy Terraform source
+files or deploy Azure resources.
 
-## Stage 1: create or update a management repository
+## What gets copied
 
-The workflow at
-[`.github/workflows/create-management-repository.yml`](./.github/workflows/create-management-repository.yml)
-uses Terraform in [`bootstrap/github`](./bootstrap/github) to create a
-repository (default `alz-mg-policy`) and upload:
+The example configures `alz-mg-policy` and `alz-sub-vending` with:
 
-- Terraform CI and CD workflows from [`.github/workflow-templates`](./.github/workflow-templates)
-- The Entra application, service principal, and GitHub federation Terraform
-  from [`bootstrap/azure-identity`](./bootstrap/azure-identity)
+- `.github/workflows/ci.yaml` and `.github/workflows/cd.yaml` from the ALZ
+  GitHub Actions caller workflows under
+  `alz-accelerator-test/output/bootstrap/v7.3.2/alz/github/actions/terraform/main/workflows`.
+- `.github/workflows/ci-template.yaml` and
+  `.github/workflows/cd-template.yaml` in the shared repository named by
+  `workflow_template_repository`, from the corresponding ALZ reusable
+  workflows under `.../actions/terraform/templates/workflows`.
 
-It creates the `identity-bootstrap` and `production` GitHub Actions
-environments. If the selected repository or files already exist, the workflow
-imports them into its temporary Terraform state before planning. It does not
-run the full ALZ accelerator or copy/deploy management-group policies.
+The caller workflows use the reusable workflows in the shared repository.
+That shared repository must already exist and be accessible to GitHub Actions.
+The PAT must have permission to write files to it and to every target
+repository.
 
-### Configure and run Stage 1
+## Branch protection and environments
 
-1. Add the **PAT value** as the `ORG_BOOTSTRAP_PAT` Actions secret in this
-   repository. The PAT's display name (for example, “Azure Landing Zone”) is
-   only a label. The token must be authorized by the organization and able to
-   create/manage repositories, files, and Actions environments.
-2. Push this workflow and its Terraform files to the default `main` branch.
-3. In GitHub, open **Actions → Create management repository with Terraform →
-   Run workflow**. Choose a repository name and visibility. Keep
-   `confirm_apply` off for a plan-only run; review the plan in the run logs.
-4. Run it again with `confirm_apply` on to apply. The selected repository can
-   be an existing `alz-mg-policy`; existing managed resources are imported
-   before the plan. Future repository names can be supplied the same way.
+The repository/file workflow manages branch protection. A separate workflow,
+**Create repository environments and values**, manages environments,
+variables, and secrets.
 
-The repository-creation Terraform has no Azure provider, backend, or Azure
-subscription variables. Its runner state is temporary; the workflow reconstructs
-state by importing existing managed resources on each run.
+Each repository entry in `repositories.tfvars.json` can define:
 
-## Stage 2: create the Entra service principal and federation
+- `branch_protection`: the `main` branch policy, required PR approval count,
+  required status checks, and merge protections.
+- `environments`: a map of environment names to `variables` and `secrets`
+  lists. The example configures `plan` and `apply` environments.
 
-The generated [CD workflow template](./.github/workflow-templates/cd-template.yaml)
-runs the copied Terraform from `terraform/identity` in the target repository.
-It creates an Entra application, service principal, and federated identity
-credential whose subject is
-`repo:<owner>/<repository>:environment:production`. It does not create Azure
-resources, assign Azure roles, or require an Azure subscription.
+The environment workflow creates environment variables from
+`environment_variable_values` in `repositories.tfvars.json`. The test
+configuration already contains test values. Its JSON shape is:
 
-Before that workflow can use OIDC, an Entra administrator must create a
-separate **bootstrap** application/service principal and federated credential
-for the target repository's `identity-bootstrap` environment:
+```json
+{
+  "alz-mg-policy": {
+    "plan": {
+      "AZURE_CLIENT_ID": "<client-id>",
+      "AZURE_TENANT_ID": "<tenant-id>",
+      "AZURE_SUBSCRIPTION_ID": "<subscription-id>",
+      "BACKEND_AZURE_RESOURCE_GROUP_NAME": "<resource-group>",
+      "BACKEND_AZURE_STORAGE_ACCOUNT_NAME": "<storage-account>",
+      "BACKEND_AZURE_STORAGE_ACCOUNT_CONTAINER_NAME": "<container>"
+    },
+    "apply": {
+      "AZURE_CLIENT_ID": "<client-id>",
+      "AZURE_TENANT_ID": "<tenant-id>",
+      "AZURE_SUBSCRIPTION_ID": "<subscription-id>",
+      "BACKEND_AZURE_RESOURCE_GROUP_NAME": "<resource-group>",
+      "BACKEND_AZURE_STORAGE_ACCOUNT_NAME": "<storage-account>",
+      "BACKEND_AZURE_STORAGE_ACCOUNT_CONTAINER_NAME": "<container>"
+    }
+  }
+}
+```
 
-- Issuer: `https://token.actions.githubusercontent.com`
-- Audience: `api://AzureADTokenExchange`
-- Subject: `repo:<owner>/<repository>:environment:identity-bootstrap`
+Add a matching entry for each configured repository. The `apply` environment
+uses the same variable names but can have different values.
 
-The bootstrap identity needs Entra directory permission to create
-applications, service principals, and federated credentials (for example, an
-appropriately approved Application Administrator role). No subscription role
-is needed for this identity-only stage.
+Environment secret values come from `environment_secret_values` in
+`repositories.tfvars.json`. Use the same nested shape, but place test secret
+values under the configured secret names:
 
-After the repository exists:
+```json
+{
+  "alz-mg-policy": {
+    "plan": {
+      "AZURE_CLIENT_SECRET": "<secret-value>"
+    },
+    "apply": {
+      "AZURE_CLIENT_SECRET": "<secret-value>"
+    }
+  }
+}
+```
 
-1. Ask the Entra administrator to create the bootstrap identity and the
-   federation above. Add `AZURE_BOOTSTRAP_CLIENT_ID` and `AZURE_TENANT_ID` as
-   Actions variables in the target repository's `identity-bootstrap`
-   environment.
-2. Protect the `identity-bootstrap` environment with the desired reviewers.
-3. Run **Actions → Create Entra service principal and GitHub federation** in
-   the target repository. First run with `enable_apply` off and review the
-   plan. Then run with `enable_apply` on to create the Entra objects. Applying
-   requires the repository variable `ENABLE_IDENTITY_APPLY=true`.
-4. Record the workflow output `application_client_id`. An Entra/Azure
-   administrator must separately grant the resulting service principal the
-   least-privilege Azure roles required for future management-group
-   deployments. The generated `production` federation is intended for those
-   later deployment workflows.
+The example contains fake test secret values only. Never put real credentials
+in `repositories.tfvars.json`; use a separate secret-management flow for real
+deployments. The workflow validates that every configured variable/secret
+name has a non-empty value before Terraform runs. Terraform creates the
+environment variables and secrets.
 
-The identity workflow uses local Terraform state and is intended as a
-one-time POC operation. It does not require `BOOTSTRAP_SUBSCRIPTION_ID`,
-remote Azure state, or an Azure subscription. Do not rerun it after successful
-creation unless you first configure durable state or import the existing Entra
-objects.
+Add a key under `repositories` in the tfvars JSON to create another repo.
+Within each repo, `files` maps the destination path to a source file path and,
+when needed, `template_variables` supplies values for the source file's
+Terraform `templatefile` placeholders.
 
-## Scope and next stage
+These are real GitHub Actions workflows; the caller files are placed in
+`.github/workflows/`. No Terraform source is copied, so the workflows cannot
+successfully validate or deploy until Terraform configuration is added to the
+target repository at the configured root module path.
 
-The repository created here contains the identity Terraform needed for this
-POC. It does not yet copy or run the ALZ management-group policy Terraform
-from `alz-accelerator-test`. That policy deployment is a later stage: it
-requires the management code, durable Terraform state, an Azure subscription,
-and appropriate management-group permissions. The copied ALZ accelerator
-source in this repository is not invoked by either workflow.
+## Run from GitHub
+
+1. Update `workflow_template_repository`, source/template paths, and
+   `template_variables` in
+   [`repositories.tfvars.json`](./bootstrap/github/repositories.tfvars.json).
+   Add any additional target repositories and file mappings there.
+2. Add the PAT value as the `ORG_BOOTSTRAP_PAT` Actions secret. Its displayed
+   name is only a label. The token must be organization-approved and able to
+   create repositories and write contents to both the shared workflow repo
+   and target repos. For branch protection, the fine-grained PAT needs
+   **Administration: Read and write** for each target repository. A classic
+   PAT needs the `repo` scope. If the organization uses SSO, authorize the PAT
+   for the organization.
+3. Commit and push the config, Terraform root, workflow source files, and
+   reusable workflow source files to `main`.
+4. Open **Actions → Create repositories and copy GitHub Actions workflow files → Run
+   workflow**. Leave `confirm_apply` off to review the plan, then rerun with
+   `confirm_apply` enabled to create/update the repos and files.
+5. Open **Actions → Create repository environments and values → Run
+   workflow**. Leave `confirm_apply` off to review the environment plan, then
+   rerun with `confirm_apply` enabled to create/update environments,
+   variables, and secrets.
+
+Existing target repositories must use `main` as their default branch. The
+workflow imports existing repositories and configured files into temporary
+Terraform state before planning, so repeated runs can update them. State is
+not persisted between runs.
+
+For apply runs, the repository/file workflow temporarily removes branch
+protection, applies repository files, and recreates branch protection
+afterward. This bootstrap sequence is required because the required `CI`
+status check cannot exist until the CI workflow file has been committed.
+Environments, variables, and secrets are managed separately by the
+environment workflow.
