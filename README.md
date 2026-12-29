@@ -9,7 +9,7 @@ files or deploy Azure resources.
 
 ## What gets copied
 
-The example configures `alz-mg-policy` and `alz-sub-vending` with:
+The example configures `alz-management` and `alz-connectivity` with:
 
 - `.github/workflows/ci.yaml` and `.github/workflows/cd.yaml` from the ALZ
   GitHub Actions caller workflows under

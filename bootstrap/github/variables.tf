@@ -7,6 +7,8 @@ variable "repositories" {
   description = "Repositories to create or update, with destination paths mapped to source YAML files."
   type = map(object({
     visibility = optional(string, "private")
+    entra_application_name = optional(string, "")
+    azure_subscription_id  = optional(string, "")
     branch_protection = optional(object({
       pattern                         = optional(string, "main")
       required_approving_review_count = optional(number, 1)
