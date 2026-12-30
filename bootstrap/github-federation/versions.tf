@@ -18,16 +18,7 @@ provider "azuread" {
 }
 
 provider "azurerm" {
-  alias           = "alz_management"
-  subscription_id = var.repositories["alz-management"].azure_subscription_id
-  use_cli         = true
-
-  features {}
-}
-
-provider "azurerm" {
-  alias           = "alz_connectivity"
-  subscription_id = var.repositories["alz-connectivity"].azure_subscription_id
+  subscription_id = values(var.repositories)[0].azure_subscription_id
   use_cli         = true
 
   features {}

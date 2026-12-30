@@ -4,6 +4,7 @@
 *.tfstate
 *.tfstate.*
 *.tfplan
+tfplan*
 **/tfplan
 terraform.tfvars
 terraform.tfvars.json
